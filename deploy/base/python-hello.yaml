@@ -1,0 +1,119 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The values in double curly brackets (namespace, cluster_name, dns_zone) are
+# filled in by the deploy workflow (gitopsmanager/k8s-deploy) from the cluster
+# it deploys to. The image has no registry or tag here: the deploy workflow
+# sets both.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: python-hello
+  namespace: {{ namespace }}
+  labels:
+    app.kubernetes.io/name: python-hello
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: python-hello
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: python-hello
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: python-hello
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: python-hello
+  namespace: {{ namespace }}
+  labels:
+    app.kubernetes.io/name: python-hello
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: python-hello
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
+---
+# The Ingress is here for its host name: external-dns makes the DNS record
+# from it. Traefik is the default class and serves it with the zone's
+# certificate, its default.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: python-hello
+  namespace: {{ namespace }}
+  annotations:
+    external-dns.alpha.kubernetes.io/hostname: {{ cluster_name }}-{{ namespace }}-python-hello.{{ dns_zone }}
+    external-dns.alpha.kubernetes.io/ttl: "60"
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  rules:
+    - host: {{ cluster_name }}-{{ namespace }}-python-hello.{{ dns_zone }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: python-hello
+                port:
+                  number: 80
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: python-hello
+  namespace: {{ namespace }}
+  annotations:
+    # The core stack's Traefik only picks up routes with this class.
+    kubernetes.io/ingress.class: traefik-internal
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`{{ cluster_name }}-{{ namespace }}-python-hello.{{ dns_zone }}`)
+      services:
+        - name: python-hello
+          port: 80
+  tls: {}

@@ -1,0 +1,8 @@
+# The overlay the workflow deploys. The deploy workflow adds the image's
+# registry and tag to this file in the continuous-deployment repo; nothing
+# here names a registry.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base

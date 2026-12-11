@@ -1,0 +1,257 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Builds the example app's image and deploys it to a cluster through Argo CD.
+#
+#   build   on a GitHub-hosted runner, with gitopsmanager/multicloud-build-action.
+#           The image goes to a cloud registry (aws, azure, gcp, all), or into
+#           a file kept as a workflow artifact (file).
+#   load    only for file: a runner that can reach the cluster's own registry
+#           takes the file and pushes it there. This is how a local k3s cluster
+#           gets an image that was built on GitHub.
+#   deploy  gitopsmanager/k8s-deploy, on a runner that can reach Argo CD.
+#
+# Start it by hand (Actions, "build and deploy", Run workflow), or call it from
+# another workflow: every setting is an input, and falls back to a repository
+# variable of the calling repo when the input is left empty. The README lists
+# the variables and secrets.
+name: build and deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Where the image goes. file = a file, loaded into the cluster's own registry (local k3s)."
+        type: choice
+        options: [file, aws, azure, gcp, all, none]
+        default: file
+      target_environment:
+        description: "The environment in the environment map to deploy to."
+        type: string
+        default: dev
+      target_cluster:
+        description: "The cluster, when the environment has more than one."
+        type: string
+        default: ""
+      namespace:
+        description: "The namespace to deploy into."
+        type: string
+        default: python-hello
+      deploy_runner:
+        description: "The runner that deploys: a label, or a JSON list of labels. Empty = the variable DEPLOY_RUNNER, then gom-local."
+        type: string
+        default: ""
+      deploy:
+        description: "Deploy after building."
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      push:
+        description: "Where the image goes: file, aws, azure, gcp, all or none."
+        type: string
+        default: file
+      target_environment:
+        type: string
+        default: dev
+      target_cluster:
+        type: string
+        default: ""
+      namespace:
+        type: string
+        default: python-hello
+      deploy_runner:
+        description: "The runner that loads and deploys: a label, or a JSON list of labels."
+        type: string
+        default: ""
+      deploy:
+        type: boolean
+        default: true
+      source_repository:
+        description: "The repo that holds the app. A fork's own name, when this workflow is called from the fork."
+        type: string
+        default: gitopsmanager/python-hello
+      ref:
+        description: "The branch, tag or commit of the app's repo to build and deploy."
+        type: string
+        default: main
+      cd_repo:
+        description: "The continuous-deployment repo's name. Empty = the variable CD_REPO."
+        type: string
+        default: ""
+      cd_repo_org:
+        description: "The continuous-deployment repo's owner. Empty = the variable CD_REPO_ORG, then the calling repo's owner."
+        type: string
+        default: ""
+      env_map:
+        description: "The environment map (JSON) k8s-deploy reads. Empty = the variable ENV_MAP, then the runner's own ENV_MAP."
+        type: string
+        default: ""
+      load_registry:
+        description: "For file: the registry the deploy runner pushes to. Empty = the variable LOAD_REGISTRY, then gom-registry:5000."
+        type: string
+        default: ""
+    secrets:
+      CONTINUOUS_DEPLOYMENT_GH_APP_ID:
+        required: false
+      CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY:
+        required: false
+      ARGOCD_USERNAME:
+        required: false
+      ARGOCD_PASSWORD:
+        required: false
+      ARGOCD_CA_CERT:
+        required: false
+
+permissions: {}
+
+env:
+  IMAGE_NAME: python-hello
+
+jobs:
+  build:
+    name: build (${{ inputs.push }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # the short-lived sign-in to a cloud registry; unused for file and none
+    outputs:
+      image_tag: ${{ steps.build.outputs.image_tag }}
+    steps:
+      # Started by hand there are no source_repository and ref inputs: this
+      # repo, at the branch chosen in "Run workflow". Called from another
+      # repo, github.repository is the caller, so the inputs name the app.
+      - name: Check out the app
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.source_repository || github.repository }}
+          ref: ${{ inputs.ref || github.ref }}
+
+      # @main for now: the Google Cloud registry and push=file are not in a
+      # released tag of the action yet.
+      - name: Build
+        id: build
+        uses: gitopsmanager/multicloud-build-action@main
+        with:
+          path: .
+          image: ${{ env.IMAGE_NAME }}
+          build_file: Dockerfile
+          push: ${{ inputs.push }}
+          aws_registry: ${{ vars.AWS_REGISTRY }}
+          azure_registry: ${{ vars.AZURE_REGISTRY }}
+          gcp_registry: ${{ vars.GCP_REGISTRY }}
+          aws_ecr_oidc_role_arn: ${{ vars.AWS_ECR_OIDC_ROLE_ARN }}
+          azure_acr_oidc_client_id: ${{ vars.AZURE_ACR_OIDC_CLIENT_ID }}
+          azure_acr_oidc_tenant_id: ${{ vars.AZURE_ACR_OIDC_TENANT_ID }}
+          gcp_ar_oidc_workload_identity_provider: ${{ vars.GCP_AR_OIDC_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp_ar_oidc_service_account: ${{ vars.GCP_AR_OIDC_SERVICE_ACCOUNT }}
+
+      - name: Keep the image file
+        if: ${{ inputs.push == 'file' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: python-hello-image
+          path: ${{ steps.build.outputs.output_dir }}/
+          if-no-files-found: error
+          retention-days: 1
+
+  load:
+    name: load into ${{ inputs.load_registry || vars.LOAD_REGISTRY || 'gom-registry:5000' }}
+    needs: build
+    if: ${{ inputs.push == 'file' }}
+    # A bare label or a JSON list of labels, as k8s-deploy takes it.
+    runs-on: ${{ fromJSON(startsWith(inputs.deploy_runner || vars.DEPLOY_RUNNER || 'gom-local', '[') && (inputs.deploy_runner || vars.DEPLOY_RUNNER) || format('["{0}"]', inputs.deploy_runner || vars.DEPLOY_RUNNER || 'gom-local')) }}
+    permissions:
+      actions: read
+    env:
+      LOAD_REGISTRY: ${{ inputs.load_registry || vars.LOAD_REGISTRY || 'gom-registry:5000' }}
+      IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+      # "false" for a registry with a certificate the runner trusts. The local
+      # one answers on plain HTTP.
+      LOAD_REGISTRY_PLAIN_HTTP: ${{ vars.LOAD_REGISTRY_PLAIN_HTTP || 'true' }}
+      # Used only when the runner has neither crane nor skopeo.
+      CRANE_VERSION: v0.22.1
+      CRANE_SHA256_X86_64: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+      CRANE_SHA256_ARM64: 898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110
+    steps:
+      - name: Fetch the image file
+        uses: actions/download-artifact@v7
+        with:
+          name: python-hello-image
+          path: image-in
+
+      - name: Push it to the cluster's registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="image-in/${IMAGE_NAME}.tar"
+          [[ -f "$file" ]] || { echo "::error::$file is not in the artifact."; ls -la image-in; exit 1; }
+          registry="${LOAD_REGISTRY#http://}"; registry="${registry#https://}"; registry="${registry%/}"
+          target="$registry/$IMAGE_NAME:$IMAGE_TAG"
+
+          if command -v crane >/dev/null 2>&1; then
+            tool="crane"
+          elif command -v skopeo >/dev/null 2>&1; then
+            tool="skopeo"
+          else
+            # Neither is on the runner: fetch crane, one file, checked against
+            # the checksum above before it is run.
+            case "$(uname -m)" in
+              x86_64)        arch="x86_64"; sum="$CRANE_SHA256_X86_64" ;;
+              aarch64|arm64) arch="arm64";  sum="$CRANE_SHA256_ARM64" ;;
+              *) echo "::error::No crane or skopeo on this runner, and no crane download for $(uname -m)."; exit 1 ;;
+            esac
+            dir="${RUNNER_TEMP:-/tmp}/crane-$CRANE_VERSION"
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 -o "$dir/crane.tar.gz" \
+              "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_$arch.tar.gz"
+            echo "$sum  $dir/crane.tar.gz" | sha256sum -c -
+            tar -xzf "$dir/crane.tar.gz" -C "$dir" crane
+            export PATH="$dir:$PATH"
+            tool="crane"
+          fi
+
+          echo "Pushing $file to $target with $tool"
+          if [[ "$tool" == "crane" ]]; then
+            flags=()
+            [[ "$LOAD_REGISTRY_PLAIN_HTTP" == "true" ]] && flags+=(--insecure)
+            crane push "${flags[@]}" "$file" "$target"
+          else
+            flags=()
+            [[ "$LOAD_REGISTRY_PLAIN_HTTP" == "true" ]] && flags+=(--dest-tls-verify=false)
+            skopeo copy "${flags[@]}" "docker-archive:$file" "docker://$target"
+          fi
+          echo "Pushed \`$target\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [build, load]
+    # load is skipped for every push but file; none has no image to deploy.
+    if: >-
+      ${{ !cancelled() && inputs.deploy && inputs.push != 'none'
+          && needs.build.result == 'success'
+          && (needs.load.result == 'success' || needs.load.result == 'skipped') }}
+    permissions:
+      contents: read
+    # @main for now: source_repository is not in a released tag yet.
+    uses: gitopsmanager/k8s-deploy/.github/workflows/deploy.yaml@main
+    with:
+      github_runner: ${{ inputs.deploy_runner || vars.DEPLOY_RUNNER || 'gom-local' }}
+      source_repository: ${{ inputs.source_repository || github.repository }}
+      ref: ${{ inputs.ref || github.ref }}
+      namespace: ${{ inputs.namespace }}
+      target_environment: ${{ inputs.target_environment }}
+      target_cluster: ${{ inputs.target_cluster }}
+      cd_repo: ${{ inputs.cd_repo || vars.CD_REPO }}
+      cd_repo_org: ${{ inputs.cd_repo_org || vars.CD_REPO_ORG || github.repository_owner }}
+      env_map: ${{ inputs.env_map || vars.ENV_MAP }}
+      application: python-hello
+      deploy_path: deploy
+      overlay_dir: default
+      image_base_name: python-hello
+      image_tag: ${{ needs.build.outputs.image_tag }}
+    secrets:
+      CONTINUOUS_DEPLOYMENT_GH_APP_ID: ${{ secrets.CONTINUOUS_DEPLOYMENT_GH_APP_ID }}
+      CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY: ${{ secrets.CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY }}
+      ARGOCD_USERNAME: ${{ secrets.ARGOCD_USERNAME }}
+      ARGOCD_PASSWORD: ${{ secrets.ARGOCD_PASSWORD }}
+      ARGOCD_CA_CERT: ${{ secrets.ARGOCD_CA_CERT }}
