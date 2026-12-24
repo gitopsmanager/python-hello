@@ -37,7 +37,7 @@ The app then answers at
 
 | `push` | The image goes to | Sign-in |
 |---|---|---|
-| `file` | A file, kept as a workflow artifact for a day, then loaded into the cluster's own registry by the deploy runner. For a local k3s cluster. | None |
+| `file` | A file, kept as a workflow artifact for a day, then loaded into the registry `LOAD_REGISTRY` names by the deploy runner. For a local k3s cluster, and for a cloud cluster whose runner is in that cloud. | None from GitHub. For Google Artifact Registry, Amazon ECR or Azure Container Registry the deploy runner signs in as its own identity in that cloud, which needs the right to push |
 | `aws` | Amazon ECR | GitHub OIDC, a role |
 | `azure` | Azure Container Registry | GitHub OIDC, an app registration or managed identity |
 | `gcp` | Google Artifact Registry | GitHub OIDC, Workload Identity Federation |
@@ -61,8 +61,8 @@ variables, Actions). Called from another repo, it reads that repo's.
 | `CD_REPO_ORG` | deploy, when it is not this repo's owner | `my-org` |
 | `ENV_MAP` | deploy, unless the runner has its own `ENV_MAP` | see below |
 | `DEPLOY_RUNNER` | load and deploy; default `gom-local` | `gom-local` |
-| `LOAD_REGISTRY` | `file`; default `gom-registry:5000` | `gom-registry:5000` |
-| `LOAD_REGISTRY_PLAIN_HTTP` | `file`; default `true` | `false` for a registry with a trusted certificate |
+| `LOAD_REGISTRY` | `file`; default `gom-registry:5000` | `gom-registry:5000`, or a cloud registry such as `<location>-docker.pkg.dev/<project>/<repository>` |
+| `LOAD_REGISTRY_PLAIN_HTTP` | `file`; default `true` | `false` for a registry with a trusted certificate. Ignored for a cloud registry, which is always HTTPS |
 | `AWS_REGISTRY` | `aws` | `<account>.dkr.ecr.<region>.amazonaws.com` |
 | `AWS_ECR_OIDC_ROLE_ARN` | `aws` | `arn:aws:iam::<account>:role/<role>` |
 | `AZURE_REGISTRY` | `azure` | `<name>.azurecr.io` |
@@ -96,7 +96,7 @@ local cluster:
 | Secret | What it is |
 |---|---|
 | `CONTINUOUS_DEPLOYMENT_GH_APP_ID`, `CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY` | The GitHub App that may write to the continuous-deployment repo. |
-| `ARGOCD_USERNAME`, `ARGOCD_PASSWORD` | An Argo CD account that may create and sync applications. |
+| `ARGOCD_USERNAME`, `ARGOCD_PASSWORD` | An Argo CD account that may create and sync applications. Leave them out when the deploy runner can read the cluster's admin password from where its create stored it: k8s-deploy looks it up (its README, "Secrets"). The same goes for the two secrets above on a cloud runner that can read the App from its cloud's secret store. |
 | `ARGOCD_CA_CERT` | Only when Argo CD's certificate is from your own authority (mkcert on a local cluster): that authority's public certificate, as PEM. |
 
 ## Running it
